@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "awport"
+version = "0.1.1"
+description = "Leased, firewall-gated, end-to-end encrypted TCP/UDP port forwarding for AitherMesh and AitherNet"
+readme = "README.md"
+authors = [{ name = "Aitherium", email = "hello@aitherium.com" }]
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "awdit",
+    "awnet",
+    "awseal",
+    "awwall",
+    "cryptography>=41",
+]
+
+[project.optional-dependencies]
+alerts = ["awlert"]
+tunnel = ["awtunnel"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+awport = "awport.cli:main"
+
+[project.urls]
+Homepage = "https://aitherium.github.io/awport/"
+Repository = "https://github.com/Aitherium/awport"
+Documentation = "https://aitherium.github.io/awport/"
+Issues = "https://github.com/Aitherium/awport/issues"
+
+[tool.setuptools.packages.find]
+include = ["awport*"]

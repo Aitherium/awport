@@ -1,0 +1,22 @@
+{
+  "schemaVersion": "1",
+  "name": "awport",
+  "description": "Leased, firewall-gated, forward-secret encrypted TCP/UDP port forwarding across overlay meshes and untrusted hops.",
+  "url": "https://aitherium.github.io/awport/",
+  "repository": "https://github.com/Aitherium/awport",
+  "kind": "tool",
+  "status": "public",
+  "adopt": "Open a TTL-bounded TCP or UDP port forward or an X25519+Ed25519+AES-256-GCM encrypted relay with fail-closed egress gating, live listener/upstream verification and automatic expiry teardown.",
+  "pairs_with": [
+    "awnet",
+    "awwall",
+    "awseal",
+    "awdit",
+    "awlert",
+    "awtunnel",
+    "awnix"
+  ],
+  "includes": [],
+  "speaks_to": null,
+  "generated_at": "2026-12-29T19:59:40Z"
+}
