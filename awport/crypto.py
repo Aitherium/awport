@@ -8,18 +8,23 @@ Wire protocol ``awport/v1`` for AitherNet / untrusted hops:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import secrets
 import socket
 import struct
+import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
 import awseal
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -28,6 +33,7 @@ _MAX_HANDSHAKE_BYTES = 16384
 _MAX_FRAME_BYTES = 65536
 _AAD_C2S = b"awport:v1:c2s"
 _AAD_S2C = b"awport:v1:s2c"
+_KEYGEN_LOCK = threading.Lock()
 
 
 class AuthError(Exception):
@@ -53,12 +59,16 @@ def ensure_seal_key(key_path: Optional[Path] = None) -> str:
     try:
         return awseal.public_key_hex(path=kp)
     except Exception:
-        if kp is not None:
-            kp.parent.mkdir(parents=True, exist_ok=True)
-            awseal.keygen(kp)
-            return awseal.public_key_hex(path=kp)
-        awseal.keygen()
-        return awseal.public_key_hex()
+        with _KEYGEN_LOCK:
+            try:
+                return awseal.public_key_hex(path=kp)
+            except Exception:
+                if kp is not None:
+                    kp.parent.mkdir(parents=True, exist_ok=True)
+                    awseal.keygen(kp)
+                    return awseal.public_key_hex(path=kp)
+                awseal.keygen()
+                return awseal.public_key_hex()
 
 
 def _load_priv(key_path: Optional[Path] = None):
@@ -84,21 +94,32 @@ def sign_lease(payload: Dict[str, Any], *, key_path: Optional[Path] = None) -> D
 
 def verify_lease(lease_doc: Dict[str, Any], *, expect_key: str = "") -> Dict[str, Any]:
     """Verify an awport signed lease; reports content_ok, signature_ok, key_match separately."""
+    if not isinstance(lease_doc, dict):
+        return {
+            "ok": False,
+            "content_ok": False,
+            "signature_ok": False,
+            "key_match": False,
+            "pubkey": "",
+            "sha256": "",
+        }
     claimed_sha = str(lease_doc.get("sha256") or "")
     pubkey_hex = str(lease_doc.get("pubkey") or "")
     sig_hex = str(lease_doc.get("signature") or "")
     body = {k: v for k, v in lease_doc.items() if k not in ("signature", "sha256", "pubkey")}
     raw = canonical_bytes(body)
     actual_sha = hashlib.sha256(raw).hexdigest()
-    content_ok = bool(claimed_sha and actual_sha == claimed_sha)
-    key_match = (not expect_key) or (pubkey_hex.lower() == expect_key.strip().lower())
+    content_ok = bool(claimed_sha and hmac.compare_digest(actual_sha, claimed_sha))
+    exp = expect_key.strip().lower()
+    key_match = (not exp) or hmac.compare_digest(pubkey_hex.lower(), exp)
     signature_ok = False
-    try:
-        pub = awseal.load_public_key(pubkey_hex)
-        pub.verify(bytes.fromhex(sig_hex), raw)
-        signature_ok = True
-    except (InvalidSignature, ValueError, Exception):
-        signature_ok = False
+    if pubkey_hex and sig_hex:
+        try:
+            pub = awseal.load_public_key(pubkey_hex)
+            pub.verify(bytes.fromhex(sig_hex), raw)
+            signature_ok = True
+        except (InvalidSignature, ValueError, Exception):
+            signature_ok = False
     return {
         "ok": bool(content_ok and signature_ok and key_match),
         "content_ok": content_ok,
@@ -144,7 +165,29 @@ def _derive_session_keys(shared_secret: bytes, salt: bytes) -> Tuple[bytes, byte
 
 
 def _nonce_for(seq: int) -> bytes:
+    if seq < 0 or seq >= (1 << 64):
+        raise CryptoError("AES-GCM sequence nonce exhausted")
     return struct.pack("!IQ", 0, seq)
+
+
+def _parse_x25519_and_nonce(
+    x25519_hex: str, nonce_hex: str, role_label: str
+) -> Tuple[X25519PublicKey, bytes]:
+    """Validate and decode peer X25519 public key (32 bytes) and handshake nonce (>=16 bytes)."""
+    try:
+        raw_x = bytes.fromhex(x25519_hex)
+        raw_n = bytes.fromhex(nonce_hex)
+    except ValueError as exc:
+        raise CryptoError(f"invalid {role_label} handshake hex encoding") from exc
+    if len(raw_x) != 32:
+        raise CryptoError(f"invalid {role_label} X25519 public key length: {len(raw_x)}")
+    if len(raw_n) < 16:
+        raise CryptoError(f"invalid {role_label} handshake nonce length: {len(raw_n)}")
+    try:
+        peer_x = X25519PublicKey.from_public_bytes(raw_x)
+    except ValueError as exc:
+        raise CryptoError(f"invalid {role_label} X25519 public key") from exc
+    return peer_x, raw_n
 
 
 class EncryptedStream:
@@ -240,15 +283,20 @@ def client_handshake(
         s_msg = json.loads(raw_srv.decode("utf-8"))
     except Exception as exc:
         raise CryptoError("invalid server handshake JSON") from exc
+    if not isinstance(s_msg, dict):
+        raise CryptoError("invalid server handshake object")
 
     if s_msg.get("error"):
         raise AuthError(f"relay rejected handshake: {s_msg['error']}")
+    if s_msg.get("proto") != PROTOCOL_VERSION or s_msg.get("role") != "server":
+        raise CryptoError("unsupported server handshake protocol or role")
 
     srv_pub = str(s_msg.get("pubkey") or "")
     srv_sig = str(s_msg.get("sig") or "")
     srv_x25519 = str(s_msg.get("x25519") or "")
     srv_nonce = str(s_msg.get("nonce") or "")
-    if expect_peer and srv_pub.lower() != expect_peer.strip().lower():
+    exp = expect_peer.strip().lower()
+    if exp and not hmac.compare_digest(srv_pub.lower(), exp):
         raise AuthError(f"server pubkey mismatch: got {srv_pub[:12]}, expected {expect_peer[:12]}")
 
     s_body = {
@@ -264,8 +312,12 @@ def client_handshake(
     except Exception as exc:
         raise AuthError("server Ed25519 handshake signature invalid") from exc
 
-    shared = eph_priv.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(srv_x25519)))
-    salt = hashlib.sha256(bytes.fromhex(client_nonce) + bytes.fromhex(srv_nonce)).digest()
+    srv_x_key, srv_nonce_bytes = _parse_x25519_and_nonce(srv_x25519, srv_nonce, "server")
+    try:
+        shared = eph_priv.exchange(srv_x_key)
+    except ValueError as exc:
+        raise CryptoError("X25519 key exchange failed") from exc
+    salt = hashlib.sha256(bytes.fromhex(client_nonce) + srv_nonce_bytes).digest()
     c2s_key, s2c_key = _derive_session_keys(shared, salt)
     return EncryptedStream(
         sock,
@@ -293,6 +345,8 @@ def server_handshake(
         c_msg = json.loads(raw_cli.decode("utf-8"))
     except Exception as exc:
         raise CryptoError("invalid client handshake JSON") from exc
+    if not isinstance(c_msg, dict):
+        raise CryptoError("invalid client handshake object")
 
     if c_msg.get("proto") != PROTOCOL_VERSION or c_msg.get("role") != "client":
         _send_packet(sock, canonical_bytes({"error": "protocol_mismatch"}))
@@ -321,12 +375,25 @@ def server_handshake(
         _send_packet(sock, canonical_bytes({"error": "peer_not_allowed"}))
         raise AuthError(f"client pubkey {cli_pub[:12]} not in allowlist")
 
+    # Validate client key-exchange inputs BEFORE signing & sending server reply.
+    try:
+        cli_x_key, cli_nonce_bytes = _parse_x25519_and_nonce(cli_x25519, cli_nonce, "client")
+    except CryptoError:
+        _send_packet(sock, canonical_bytes({"error": "invalid_key_exchange"}))
+        raise
+
     eph_priv = X25519PrivateKey.generate()
     eph_pub_hex = eph_priv.public_key().public_bytes(
         encoding=serialization.Encoding.Raw,
         format=serialization.PublicFormat.Raw,
     ).hex()
     srv_nonce = secrets.token_hex(16)
+
+    try:
+        shared = eph_priv.exchange(cli_x_key)
+    except ValueError as exc:
+        _send_packet(sock, canonical_bytes({"error": "invalid_key_exchange"}))
+        raise CryptoError("X25519 key exchange failed") from exc
 
     s_body = {
         "proto": PROTOCOL_VERSION,
@@ -340,8 +407,7 @@ def server_handshake(
     s_msg["sig"] = priv.sign(canonical_bytes(s_body)).hex()
     _send_packet(sock, canonical_bytes(s_msg))
 
-    shared = eph_priv.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(cli_x25519)))
-    salt = hashlib.sha256(bytes.fromhex(cli_nonce) + bytes.fromhex(srv_nonce)).digest()
+    salt = hashlib.sha256(cli_nonce_bytes + bytes.fromhex(srv_nonce)).digest()
     c2s_key, s2c_key = _derive_session_keys(shared, salt)
     return EncryptedStream(
         sock,

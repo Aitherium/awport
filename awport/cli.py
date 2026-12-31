@@ -382,7 +382,11 @@ def main(argv=None) -> int:
             print(json.dumps(remote, indent=2))
             return 0
         store, _ = _build_runtime(args)
-        print(json.dumps({"leases": [lease.to_dict() for lease in store.list_leases()], "daemon_online": False}, indent=2))
+        payload = {
+            "leases": [lease.to_dict() for lease in store.list_leases()],
+            "daemon_online": False,
+        }
+        print(json.dumps(payload, indent=2))
         return 0
 
     if args.cmd == "verify":
