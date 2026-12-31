@@ -16,7 +16,13 @@ from awport.crypto import (
     server_handshake,
 )
 from awport.firewall import FirewallGate
-from awport.store import LeaseStore, PortLease, detect_mesh_ip, parse_duration, verify_forward
+from awport.store import (
+    LeaseStore,
+    PortLease,
+    detect_mesh_ip,
+    parse_duration,
+    verify_forward,
+)
 
 _BUF_SIZE = 32768
 
@@ -91,10 +97,14 @@ class TcpForwarder(_ForwardBase):
 
     def start(self) -> int:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.lease.listen_host, int(self.lease.listen_port)))
-        srv.listen(128)
-        srv.settimeout(0.5)
+        try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self.lease.listen_host, int(self.lease.listen_port)))
+            srv.listen(128)
+            srv.settimeout(0.5)
+        except Exception:
+            srv.close()
+            raise
         self._srv = srv
         self.lease.listen_port = srv.getsockname()[1]
         self._thread = threading.Thread(
@@ -230,9 +240,13 @@ class UdpForwarder(_ForwardBase):
 
     def start(self) -> int:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.lease.listen_host, int(self.lease.listen_port)))
-        sock.settimeout(0.5)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.lease.listen_host, int(self.lease.listen_port)))
+            sock.settimeout(0.5)
+        except Exception:
+            sock.close()
+            raise
         self._sock = sock
         self.lease.listen_port = sock.getsockname()[1]
         self._thread = threading.Thread(
@@ -278,9 +292,17 @@ class UdpForwarder(_ForwardBase):
                         reason=verdict.reason,
                     )
                     continue
+                with self._lock:
+                    if self.lease.max_conns > 0 and len(self._sessions) >= self.lease.max_conns:
+                        self.denied_conns += 1
+                        continue
                 up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 up.settimeout(1.0)
                 with self._lock:
+                    if self.lease.max_conns > 0 and len(self._sessions) >= self.lease.max_conns:
+                        self.denied_conns += 1
+                        up.close()
+                        continue
                     self._sessions[client_addr] = (up, time.monotonic())
                     self.active_conns = len(self._sessions)
                     self.total_conns += 1
@@ -368,10 +390,14 @@ class EncryptedRelayServer(_ForwardBase):
 
     def start(self) -> int:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.lease.listen_host, int(self.lease.listen_port)))
-        srv.listen(128)
-        srv.settimeout(0.5)
+        try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self.lease.listen_host, int(self.lease.listen_port)))
+            srv.listen(128)
+            srv.settimeout(0.5)
+        except Exception:
+            srv.close()
+            raise
         self._srv = srv
         self.lease.listen_port = srv.getsockname()[1]
         self._thread = threading.Thread(
@@ -393,6 +419,12 @@ class EncryptedRelayServer(_ForwardBase):
             except OSError:
                 break
             peer_ip = addr[0]
+            reason = self._check_budget_and_ttl()
+            if reason:
+                cli.close()
+                if reason == "expired":
+                    self.stop()
+                continue
             verdict = self.firewall.check_inbound(
                 peer_ip, self.lease.listen_port, path=f"/awport/relay/{self.lease.lease_id}"
             )
@@ -542,10 +574,14 @@ class EncryptedRelayClient(_ForwardBase):
 
     def start(self) -> int:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.lease.listen_host, int(self.lease.listen_port)))
-        srv.listen(128)
-        srv.settimeout(0.5)
+        try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self.lease.listen_host, int(self.lease.listen_port)))
+            srv.listen(128)
+            srv.settimeout(0.5)
+        except Exception:
+            srv.close()
+            raise
         self._srv = srv
         self.lease.listen_port = srv.getsockname()[1]
         self._thread = threading.Thread(
@@ -561,12 +597,39 @@ class EncryptedRelayClient(_ForwardBase):
                 self.stop()
                 break
             try:
-                cli, _ = self._srv.accept()
+                cli, addr = self._srv.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
+            peer_ip = addr[0]
+            reason = self._check_budget_and_ttl()
+            if reason:
+                cli.close()
+                if reason == "expired":
+                    self.stop()
+                continue
+            verdict = self.firewall.check_inbound(
+                peer_ip, self.lease.listen_port, path=f"/awport/relay-client/{self.lease.lease_id}"
+            )
+            if not verdict.allowed:
+                with self._lock:
+                    self.denied_conns += 1
+                self.store.audit(
+                    "denied_ingress",
+                    lease_id=self.lease.lease_id,
+                    peer_ip=peer_ip,
+                    port=self.lease.listen_port,
+                    verdict=verdict.verdict,
+                    reason=verdict.reason,
+                )
+                cli.close()
+                continue
             with self._lock:
+                if self.lease.max_conns > 0 and self.active_conns >= self.lease.max_conns:
+                    self.denied_conns += 1
+                    cli.close()
+                    continue
                 self.active_conns += 1
                 self.total_conns += 1
             threading.Thread(target=self._handle_local, args=(cli,), daemon=True).start()
@@ -745,15 +808,15 @@ class PortManager:
         # Optional public HTTPS exposure via awtunnel when scope == "public"
         if scope == "public":
             try:
-                import awtunnel
-
-                tun = awtunnel.AitherTunnel()
-                status = tun.up(port=bound_port)
-                lease.public_url = str(getattr(status, "url", "") or "")
+                tun_handle, pub_url = _start_public_tunnel(
+                    bound_port,
+                    local_host=("127.0.0.1" if lease.listen_host in ("0.0.0.0", "", "::") else lease.listen_host),
+                )
+                lease.public_url = pub_url
                 lease = self.store.sign(lease)
                 fwd.lease = lease
                 with self._lock:
-                    self._tunnels[lease.lease_id] = tun
+                    self._tunnels[lease.lease_id] = tun_handle
             except Exception as exc:  # noqa: BLE001
                 fwd.stop()
                 raise RuntimeError(f"awtunnel public expose failed: {exc}") from exc
@@ -789,7 +852,10 @@ class PortManager:
             tun = self._tunnels.pop(lease_id, None)
         if tun is not None:
             try:
-                tun.down()
+                if hasattr(tun, "close"):
+                    tun.close()
+                elif hasattr(tun, "down"):
+                    tun.down()
             except Exception:  # noqa: BLE001
                 pass
         if fwd is not None:
@@ -849,6 +915,73 @@ class PortManager:
             self.close_lease(lid, reason="shutdown")
 
 
+class _PublicTunnelHandle:
+    """Runs an async ``awtunnel.AitherTunnel`` on a dedicated daemon event-loop thread."""
+
+    def __init__(self, tun: Any, loop: Any, thread: threading.Thread) -> None:
+        self._tun = tun
+        self._loop = loop
+        self._thread = thread
+
+    def close(self) -> None:
+        import asyncio
+
+        try:
+            if self._loop.is_running():
+                fut = asyncio.run_coroutine_threadsafe(self._tun.stop(), self._loop)
+                fut.result(timeout=10.0)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+            except Exception:  # noqa: BLE001
+                pass
+            self._thread.join(timeout=2.0)
+
+
+def _start_public_tunnel(bound_port: int, *, local_host: str = "127.0.0.1") -> Tuple[Any, str]:
+    """Start an ``awtunnel.AitherTunnel`` for ``local_host:bound_port`` and return (handle, url)."""
+    import asyncio
+
+    import awtunnel
+
+    tun = awtunnel.AitherTunnel(local_port=int(bound_port), local_host=local_host)
+    if hasattr(tun, "up") and not hasattr(tun, "start"):
+        status = tun.up(port=bound_port)
+        return tun, str(getattr(status, "url", "") or status or "")
+
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    def _run_loop() -> None:
+        asyncio.set_event_loop(loop)
+        ready.set()
+        loop.run_forever()
+        loop.close()
+
+    thread = threading.Thread(target=_run_loop, daemon=True, name=f"awport-tun-{bound_port}")
+    thread.start()
+    ready.wait(timeout=5.0)
+    try:
+        url = asyncio.run_coroutine_threadsafe(tun.start(), loop).result(timeout=45.0)
+    except Exception:
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except Exception:  # noqa: BLE001
+            pass
+        thread.join(timeout=2.0)
+        raise
+    return _PublicTunnelHandle(tun, loop, thread), str(url or "")
+
+
+_MAX_CONTROL_BODY = 65536
+
+
+class _PayloadTooLargeError(ValueError):
+    """Raised when a control-plane HTTP request exceeds the body size cap."""
+
+
 def create_control_server(
     manager: PortManager,
     *,
@@ -870,11 +1003,19 @@ def create_control_server(
             self.wfile.write(raw)
 
         def _body(self) -> Dict[str, Any]:
+            raw_len = self.headers.get("Content-Length", "0")
             try:
-                n = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                n = 0
-            return json.loads((self.rfile.read(min(n, 65536)) or b"{}").decode("utf-8"))
+                n = int(raw_len)
+            except ValueError as exc:
+                raise ValueError(f"invalid Content-Length: {raw_len!r}") from exc
+            if n < 0:
+                raise ValueError("negative Content-Length")
+            if n > _MAX_CONTROL_BODY:
+                raise _PayloadTooLargeError(f"request body too large: {n} > {_MAX_CONTROL_BODY}")
+            doc = json.loads((self.rfile.read(n) or b"{}").decode("utf-8"))
+            if not isinstance(doc, dict):
+                raise ValueError("request body must be a JSON object")
+            return doc
 
         def do_GET(self):
             if self.path == "/health":
@@ -921,6 +1062,8 @@ def create_control_server(
                     self._send(200 if ok else 404, {"closed": ok})
                 else:
                     self._send(404, {"error": "not found"})
+            except _PayloadTooLargeError as exc:
+                self._send(413, {"error": str(exc)})
             except PermissionError as exc:
                 self._send(403, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001

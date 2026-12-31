@@ -122,6 +122,13 @@ class PortLease:
         return cls(**valid)
 
 
+def _fmt_endpoint(host: str, port: int) -> str:
+    h = (host or "").strip()
+    if ":" in h and not h.startswith("["):
+        return f"[{h}]:{int(port)}"
+    return f"{h}:{int(port)}"
+
+
 def verify_forward(
     listen_host: str,
     listen_port: int,
@@ -135,14 +142,20 @@ def verify_forward(
 
     Follows the aw* law: never collapse "listener dead" and "upstream dead" into one boolean.
     """
-    probe_host = "127.0.0.1" if listen_host in ("0.0.0.0", "", "::") else listen_host
+    if listen_host == "::":
+        probe_host = "::1"
+    elif listen_host in ("0.0.0.0", ""):
+        probe_host = "127.0.0.1"
+    else:
+        probe_host = listen_host
     proto_l = proto.lower()
 
     if proto_l == "udp":
         # UDP is connectionless; check upstream via awnet/DNS and verify socket reachability
         listener_ok = True
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            af = socket.AF_INET6 if ":" in probe_host else socket.AF_INET
+            with socket.socket(af, socket.SOCK_DGRAM) as s:
                 s.settimeout(timeout)
                 s.connect((probe_host, int(listen_port)))
         except OSError:
@@ -157,8 +170,8 @@ def verify_forward(
         }
 
     # TCP: check listener AND upstream independently using awnet.check_peer (3-valued!)
-    listener_res = awnet.check_peer(f"{probe_host}:{int(listen_port)}", timeout=timeout)
-    upstream_res = awnet.check_peer(f"{target_host}:{int(target_port)}", timeout=timeout)
+    listener_res = awnet.check_peer(_fmt_endpoint(probe_host, int(listen_port)), timeout=timeout)
+    upstream_res = awnet.check_peer(_fmt_endpoint(target_host, int(target_port)), timeout=timeout)
     return {
         "ok": bool(listener_res.ok is True and upstream_res.ok is True),
         "proto": "tcp",
@@ -187,6 +200,7 @@ class LeaseStore:
         self.key_path = key_path or default_key_path()
         self.notify_awlert = notify_awlert
         self._lock = threading.Lock()
+        self._audit_lock = threading.Lock()
 
     def sign(self, lease: PortLease) -> PortLease:
         signed = sign_lease(lease.to_dict(), key_path=self.key_path)
@@ -233,7 +247,21 @@ class LeaseStore:
         return [PortLease.from_dict(v) for v in docs.values()]
 
     def audit(self, event: str, **fields: Any) -> Dict[str, Any]:
-        return awdit.append(self.log_path, event, **fields)
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - Windows
+            fcntl = None  # type: ignore[assignment]
+        lock_file = Path(str(self.log_path) + ".awport.lock")
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        with self._audit_lock:
+            if fcntl is not None:
+                with lock_file.open("a+") as lfh:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        return awdit.append(self.log_path, event, **fields)
+                    finally:
+                        fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+            return awdit.append(self.log_path, event, **fields)
 
     def audit_verify(self) -> Dict[str, Any]:
         if not self.log_path.exists():
